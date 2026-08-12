@@ -1,0 +1,13 @@
+faiss-cpu
+sentence-transformers
+torch
+spacy
+pysbd
+networkx
+pypdf
+beautifulsoup4
+openpyxl
+streamlit
+firebase-admin
+mapbox-vector-tile
+protobuf
