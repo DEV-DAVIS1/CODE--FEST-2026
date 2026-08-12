@@ -11,3 +11,6 @@ streamlit
 firebase-admin
 mapbox-vector-tile
 protobuf
+pytesseract
+pymupdf
+pillow

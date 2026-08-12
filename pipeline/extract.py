@@ -43,6 +43,8 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .clean import clean_text, dedupe_preserve_order, format_value, is_informative
+
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = {".pdf", ".html", ".htm", ".json", ".csv", ".xlsx", ".pbf"}
@@ -166,15 +168,71 @@ def _identify(path: Path) -> tuple[str, int | None]:
     return doc_id, fenomeno
 
 
+# Si pypdf extrae menos de esto por pagina, se asume que es una pagina
+# escaneada (imagen sin capa de texto) y se intenta OCR sobre ella.
+_OCR_MIN_CHARS_PER_PAGE = 20
+
+
+def _ocr_page(path: Path, page_index: int, lang: str = "spa+eng") -> str:
+    """
+    OCR de respaldo para paginas de PDF sin capa de texto (escaneos). Renderiza
+    la pagina a imagen con PyMuPDF y la pasa por Tesseract. Import perezoso:
+    si pytesseract/PyMuPDF/el binario de tesseract no estan instalados, el
+    caller debe capturar la excepcion y seguir con el texto vacio (mismo
+    comportamiento que antes de agregar OCR, sin romper el resto del corpus).
+    """
+    import io
+
+    import pymupdf as fitz
+    import pytesseract
+    from PIL import Image
+
+    # Paginas escaneadas de gran formato pueden rendear a pixmaps enormes;
+    # es contenido propio del corpus (no una imagen externa no confiable),
+    # asi que se desactiva el limite de PIL en vez de perder la pagina.
+    Image.MAX_IMAGE_PIXELS = None
+
+    with fitz.open(str(path)) as pdf:
+        pix = pdf[page_index].get_pixmap(dpi=300)
+        img = Image.open(io.BytesIO(pix.tobytes("png")))
+
+    try:
+        return pytesseract.image_to_string(img, lang=lang)
+    except pytesseract.TesseractError:
+        # Paquete de idioma (p.ej. "spa") no instalado en el entorno: se
+        # reintenta solo con ingles en vez de perder la pagina por completo.
+        return pytesseract.image_to_string(img, lang="eng")
+
+
 def extract_pdf(path: Path) -> dict[str, Any]:
-    """Extrae texto de un PDF pagina por pagina usando pypdf."""
+    """
+    Extrae texto de un PDF pagina por pagina usando pypdf. Si una pagina no
+    tiene capa de texto (PDF escaneado como imagen), cae a OCR (Tesseract)
+    para no perder el documento por completo.
+    """
     from pypdf import PdfReader
 
     doc_id, fenomeno = _identify(path)
     reader = PdfReader(str(path))
     pages_text = []
-    for page in reader.pages:
-        pages_text.append(page.extract_text() or "")
+    ocr_pages = 0
+    for i, page in enumerate(reader.pages):
+        text = page.extract_text() or ""
+        if len(text.strip()) < _OCR_MIN_CHARS_PER_PAGE:
+            try:
+                ocr_text = _ocr_page(path, i)
+            except Exception:
+                logger.warning(
+                    "Pagina %d de %s parece escaneada y el OCR de respaldo fallo "
+                    "(pytesseract/tesseract-ocr no disponible?); se deja sin texto.",
+                    i,
+                    path.name,
+                )
+            else:
+                if len(ocr_text.strip()) > len(text.strip()):
+                    text = ocr_text
+                    ocr_pages += 1
+        pages_text.append(text)
 
     metadata = dict(reader.metadata or {})
     title = metadata.get("/Title") or path.stem
@@ -186,9 +244,10 @@ def extract_pdf(path: Path) -> dict[str, Any]:
         "fenomeno": fenomeno,
         "source_path": str(path),
         "title": title,
-        "text": "\n\n".join(pages_text).strip(),
+        "text": clean_text("\n\n".join(pages_text)),
         "metadata": {
             "num_pages": len(reader.pages),
+            "ocr_pages": ocr_pages,
             **{k.lstrip("/").lower(): v for k, v in metadata.items()},
         },
     }
@@ -218,7 +277,7 @@ def extract_html(path: Path) -> dict[str, Any]:
         "fenomeno": fenomeno,
         "source_path": str(path),
         "title": title,
-        "text": "\n".join(lines),
+        "text": clean_text("\n".join(lines)),
         "metadata": {},
     }
 
@@ -276,7 +335,7 @@ def extract_json(path: Path) -> dict[str, Any]:
         "fenomeno": fenomeno,
         "source_path": str(path),
         "title": data.get("title") if isinstance(data, dict) else path.stem,
-        "text": "\n".join(collected).strip(),
+        "text": clean_text("\n".join(collected)),
         "metadata": extra_metadata,
     }
 
@@ -285,7 +344,8 @@ def extract_csv(path: Path) -> dict[str, Any]:
     """
     Extrae texto de un CSV serializando cada fila como "col: valor; col: valor".
     Util para tablas de datos que aportan contexto textual (ej. registros,
-    catalogos, listados).
+    catalogos, listados). Se descartan columnas sin senal (vacias, "N/A") y
+    filas duplicadas para no inflar el texto con ruido repetido.
     """
     doc_id, fenomeno = _identify(path)
     rows_text = []
@@ -293,7 +353,7 @@ def extract_csv(path: Path) -> dict[str, Any]:
         reader = csv.DictReader(fh)
         fieldnames = reader.fieldnames or []
         for row in reader:
-            line = "; ".join(f"{k}: {v}" for k, v in row.items() if v)
+            line = "; ".join(f"{k}: {format_value(v)}" for k, v in row.items() if is_informative(k, v))
             if line:
                 # Punto final para que el segmentador de oraciones (chunk.py)
                 # trate cada fila como una oracion propia; sin puntuacion,
@@ -303,6 +363,8 @@ def extract_csv(path: Path) -> dict[str, Any]:
                 # detectado al probar con datasets CSV del corpus).
                 rows_text.append(line if line.endswith((".", "!", "?")) else line + ".")
 
+    rows_text = dedupe_preserve_order(rows_text)
+
     return {
         "doc_id": doc_id,
         "fuente": path.name,
@@ -310,13 +372,18 @@ def extract_csv(path: Path) -> dict[str, Any]:
         "fenomeno": fenomeno,
         "source_path": str(path),
         "title": path.stem,
-        "text": "\n".join(rows_text),
+        "text": clean_text("\n".join(rows_text)),
         "metadata": {"columns": fieldnames, "num_rows": len(rows_text)},
     }
 
 
 def extract_xlsx(path: Path) -> dict[str, Any]:
-    """Extrae texto de todas las hojas de un XLSX usando openpyxl."""
+    """
+    Extrae texto de todas las hojas de un XLSX usando openpyxl. Se descartan
+    columnas sin senal (vacias, flags en falso) y filas duplicadas, y los
+    numeros se formatean sin decimales sobrantes (evita "...12.0" en IDs que
+    en realidad son enteros).
+    """
     from openpyxl import load_workbook
 
     doc_id, fenomeno = _identify(path)
@@ -329,12 +396,14 @@ def extract_xlsx(path: Path) -> dict[str, Any]:
                 header = row
                 continue
             if header:
-                pairs = [f"{h}: {v}" for h, v in zip(header, row) if v not in (None, "")]
+                pairs = [f"{h}: {format_value(v)}" for h, v in zip(header, row) if h and is_informative(str(h), v)]
                 if pairs:
                     # Punto final por la misma razon que en extract_csv (ver
                     # comentario ahi): evita "oraciones" gigantes sin
                     # puntuacion al fusionar muchas filas consecutivas.
                     sheets_text.append(f"[{sheet.title}] " + "; ".join(pairs) + ".")
+
+    sheets_text = dedupe_preserve_order(sheets_text)
 
     return {
         "doc_id": doc_id,
@@ -343,9 +412,24 @@ def extract_xlsx(path: Path) -> dict[str, Any]:
         "fenomeno": fenomeno,
         "source_path": str(path),
         "title": path.stem,
-        "text": "\n".join(sheets_text),
+        "text": clean_text("\n".join(sheets_text)),
         "metadata": {"sheets": wb.sheetnames},
     }
+
+
+# Tiles de mapa vecinos (mismo zoom o zooms distintos) suelen repetir
+# features identicos (mismo municipio/zona). _seen_pbf_features se reinicia
+# una vez por corrida de extract_corpus() (ver reset_pbf_dedup) para
+# deduplicar a nivel de TODO el corpus, no solo dentro de un archivo, que es
+# donde de verdad se concentraba el ruido casi-duplicado observado en el
+# corpus real (decenas de tiles vecinos describiendo los mismos municipios).
+_seen_pbf_features: set[str] = set()
+
+
+def reset_pbf_dedup() -> None:
+    """Limpia el estado de deduplicacion cross-archivo de extract_pbf. Llamar
+    al principio de cada corrida de extract_corpus()."""
+    _seen_pbf_features.clear()
 
 
 def extract_pbf(path: Path) -> dict[str, Any]:
@@ -357,10 +441,13 @@ def extract_pbf(path: Path) -> dict[str, Any]:
 
     Cada feature de cada capa se serializa como una linea "campo: valor;
     campo: valor" a partir de sus propiedades (geometria no se incluye, solo
-    atributos). Como el mismo tileset repite features identicos en varias
-    capas/zooms, se deduplican lineas identicas dentro de un mismo archivo
-    (la especificacion solo advierte sobre duplicados, no exige una
-    estrategia especifica de deduplicacion entre archivos .pbf vecinos).
+    atributos), descartando propiedades sin senal (identificadores internos
+    como fid/*_id/*_PCODE y flags booleanos en falso/nulo: en el corpus real
+    la mayoria de las propiedades de un feature son columnas de presencia de
+    grupos armados en FALSO, que no aportan nada al texto y lo hacen leerse
+    como "ruido"). Como el mismo tileset repite features identicos en varias
+    capas/zooms/archivos vecinos, se deduplican a nivel de todo el corpus
+    (ver _seen_pbf_features) y no solo dentro de un archivo.
     """
     import mapbox_vector_tile
 
@@ -369,7 +456,6 @@ def extract_pbf(path: Path) -> dict[str, Any]:
     decoded = mapbox_vector_tile.decode(raw)
 
     lines: list[str] = []
-    seen: set[str] = set()
     layer_names = []
     for layer_name, layer in decoded.items():
         layer_names.append(layer_name)
@@ -377,12 +463,12 @@ def extract_pbf(path: Path) -> dict[str, Any]:
             props = feature.get("properties") or {}
             if not props:
                 continue
-            line = "; ".join(f"{k}: {v}" for k, v in props.items() if v not in (None, ""))
-            if not line or line in seen:
+            line = "; ".join(f"{k}: {format_value(v)}" for k, v in props.items() if is_informative(k, v))
+            if not line or line in _seen_pbf_features:
                 continue
             # Punto final por la misma razon que en extract_csv/extract_xlsx.
             line = line if line.endswith((".", "!", "?")) else line + "."
-            seen.add(line)
+            _seen_pbf_features.add(line)
             lines.append(line)
 
     return {
@@ -392,7 +478,7 @@ def extract_pbf(path: Path) -> dict[str, Any]:
         "fenomeno": fenomeno,
         "source_path": str(path),
         "title": path.stem,
-        "text": "\n".join(lines),
+        "text": clean_text("\n".join(lines)),
         "metadata": {"layers": layer_names, "num_features": len(lines)},
     }
 
@@ -430,6 +516,7 @@ def extract_corpus(input_dir: str | Path) -> Iterable[dict[str, Any]]:
     """Recorre input_dir recursivamente y produce un dict normalizado por documento."""
     input_dir = Path(input_dir)
     set_official_index(input_dir)
+    reset_pbf_dedup()
     paths = sorted(p for p in input_dir.rglob("*") if p.suffix.lower() in SUPPORTED_EXTENSIONS)
     logger.info("Encontrados %d documentos soportados en %s", len(paths), input_dir)
 
